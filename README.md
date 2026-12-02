@@ -68,7 +68,7 @@ In short:
 Every message carries a number, `seq`, so Node-RED can **count** what was sent and what arrived.
 The count is verifiable on a dashboard.
 
-Building it taught us more than the spec expected. Three findings stand out:
+Building it taught us more than the spec expected. Four findings stand out:
 
 1. **"Publish OK" doesn't mean "delivered".** With QoS 0, the network stack accepts the data
    even when the broker is frozen. A Tab5 would only notice the outage after 15 to 30 s, too late
@@ -80,18 +80,35 @@ Building it taught us more than the spec expected. Three findings stand out:
 3. **Testing needs its own tools.** Restarting the broker takes 1–2 s, enough to turn a "14 s"
    test into a 16 s one. So the fault-injection script can also *freeze* the broker, for exact
    durations.
+4. **OPC UA on a microcontroller is a porting job.** The open62541 library builds for the Tab5's
+   ESP32-P4, but only after small patches: its clock asked the system for a timer the ESP32 does
+   not provide (every connection "timed out" after 72 ms), and an older ESP32 port of the library
+   ignored the server address and connected to the Tab5 itself. Both are fixed and documented in
+   [firmware/libraries/open62541](firmware/libraries/open62541/README.md).
 
-**Where it stands** (simulated Tab5s, Nov 19, 2026):
+**Where it stands** (Dec 2, 2026, demo day):
 
-| Acceptance test | Result |
-|---|---|
-| 10 s outage | 0 messages lost, back on MQTT in 6–8 s |
-| 14 s outage | 0 lost, stays on MQTT (correct) |
-| 16 s outage | 0 lost, switches to OPC UA at 15.7 s (target 15 ± 2 s) |
-| 40 s outage | Production dashboard keeps counting through OPC UA, 0 lost |
+The whole chain now runs on **real Tab5s**: the firmware buffers, numbers, replays and switches
+to OPC UA by itself, and Node-RED counts every message on both paths.
 
-The laptop side (Node-RED, broker, tests) is done. The Tab5 firmware and the website's switch to
-the Node-RED relay are the group's next steps, before the demo on Dec 2.
+| Acceptance test | Real Tab5s (Dec 2) | Simulated Tab5s (Nov 19–20, macOS and Linux) |
+|---|---|---|
+| 10 s outage | 0 lost (production station, 10 s freeze and 8 s stop), back on MQTT in 5.0–5.3 s | 0 lost, back in 6–8 s |
+| 14 s outage | not run on hardware | 0 lost, stays on MQTT |
+| 16 s outage | **PASS on 2 Tab5s**: switch to OPC UA at 14.7 s (target 15 ± 2 s), messages received via OPC UA, back on MQTT in 7.2–7.6 s, 0 lost | 0 lost, switch at 14.2–15.8 s |
+| 3 × 5 s, outage during replay, buffer overflow | not run on hardware | PASS (overflow: oldest unnumbered messages dropped, no false gap) |
+| 40 s outage | not run on hardware | Production dashboard keeps counting through OPC UA, 0 lost |
+
+- **Firmware** ([firmware/](firmware/)): the outage handling lives in `cplab_reliability.h`, a
+  C++ port of the Python model, tested on a computer with 16 scenarios, and is wired into every
+  sketch through `cplab_common.h`; production station 2 passed on hardware with it. The
+  maintenance Tab5 passed with student A's own version (`CPLab_Maint_Vibration_v3`). The colour
+  station and the HMI compile but were not tested on a Tab5.
+- **Laptop**: Node-RED (OPC UA server, loss check by `seq`, dashboards, relay, 7 test buttons),
+  Mosquitto and the fault-injection script, tested on macOS and Ubuntu.
+- **Still open**: the website's automatic switch to the Node-RED relay (student B), the 14 s, 3 × 5 s,
+  during-replay and overflow tests on hardware, and merging the maintenance Tab5's own network
+  code (`CPLab_Maint_Vibration_v3`) into the shared layer.
 
 ## What you will learn here
 
@@ -104,8 +121,11 @@ This repository is a good place to:
 - **Compare two industrial protocols**: MQTT (publish/subscribe through a broker) and OPC UA
   (a server holding variables), used side by side.
 - **Test timing rules properly**: the reliability logic is a 300-line Python model with
-  11 unit tests on a fake clock, so a "16 s outage" runs in milliseconds
-  ([simulator/](simulator/)).
+  13 unit tests on a fake clock, so a "16 s outage" runs in milliseconds
+  ([simulator/](simulator/)), and its C++ port runs the same scenarios on a computer before
+  going on the Tab5 ([firmware/tests/](firmware/tests/test_reliability.cpp)).
+- **Port a protocol stack to a microcontroller**: an OPC UA client on an ESP32-P4, with the
+  patches it needed ([firmware/libraries/open62541](firmware/libraries/open62541/README.md)).
 - **Inject faults on purpose**: stop, freeze or firewall the broker with one command, and
   measure the result ([scripts/](scripts/)).
 
@@ -143,6 +163,11 @@ Python ("Start simulation"), which is enough to explore Kanban and the dashboard
 | `firmware/CPLab_ColorStation` | Station 4: Hall trigger + camera colour classification, calibration | 1 Tab5 |
 | `firmware/CPLab_HMI` | Local operator panel: synoptic, OF progress, KPIs, Andon | 1 Tab5 |
 | `firmware/CPLab_Maint` | Vibration → RUN / OFF / ABNORMAL, breakdowns 24 h / 7 days, planned actions | 4 Tab5 (`MACHINE_NUM` 1..4) |
+| `firmware/CPLab_Maint_Vibration` | Newer maintenance sketch: learns the machine's normal vibration profile first | 4 Tab5 (`MACHINE_NUM` 1..4) |
+| `firmware/CPLab_Maint_Vibration_v3` | Student A's maintenance sketch with its own outage handling and a diagram of the MQTT / OPC UA paths on screen | Maintenance Tab5 used on Dec 2 |
+| `firmware/cplab_reliability.h` | Outage handling (spec v5): states, echo probe, buffer, `seq`, replay, OPC UA fallback | Every sketch |
+| `firmware/libraries/open62541` | OPC UA client library, patched for the ESP32-P4 ([README](firmware/libraries/open62541/README.md)) | Every sketch |
+| `firmware/tests/` | Tests of `cplab_reliability.h` on a computer (16 scenarios, fake clock) | Laptop |
 | `nodered/cplab_flows.json` | 5 tabs: Production, Maintenance, Supervision, Simulator, Reliability (OPC UA server, seq loss check, WebSocket relay, outage tests) + dashboard ([nodered/README.md](nodered/README.md)) | Node-RED |
 | `web/index.html` + `mqtt.min.js` | Web supervision and remote control (no server needed) | Browser |
 | `web/Festo_Command_Center.html` | Reliability view: link state, buffer, replay, Node-RED relay | Browser |
@@ -153,9 +178,9 @@ Python ("Start simulation"), which is enough to explore Kanban and the dashboard
 | `docs/` | Outage-handling spec, [Linux setup guide](docs/linux-setup.md), Wireshark teaching capture | Reference |
 | `media/` | Architecture and reliability diagrams, screenshots | README / slides |
 
-`cplab_common.h` is identical in every sketch folder (Wi-Fi via the ESP32-C6, MQTT, LWT,
-heartbeat, supervisor messages, identify/reboot, UI helpers). Edit the copy in `firmware/` and
-copy it into the four folders.
+`cplab_common.h` and `cplab_reliability.h` are identical in every sketch folder (Wi-Fi via the
+ESP32-C6, MQTT, LWT, heartbeat, supervisor messages, identify/reboot, UI helpers, outage handling).
+Edit the copies in `firmware/` and copy them into the sketch folders.
 
 ---
 
@@ -263,14 +288,24 @@ the real line with the Tab5 stations.
 
 1. **Mosquitto**: install, copy `mosquitto/mosquitto.conf`, restart the service, open ports
    1883 and 9001 in the laptop firewall (and 1880, 4840 for Node-RED and OPC UA).
-2. **Arduino IDE**: board "M5Tab5" (m5stack esp32 core 3.2.x), PSRAM enabled. Libraries:
-   M5Unified, M5GFX, PubSubClient, ArduinoJson 7. In each sketch folder, copy `config.example.h`
-   to `config.h` (ignored by Git), set the Wi-Fi, the laptop IP, and the station / machine
-   number, then flash. Board manager URLs:
+2. **Firmware**: board "M5Tab5" (M5Stack esp32 core 3.3, tested with 3.3.10). Libraries:
+   M5Unified, M5GFX, PubSubClient, ArduinoJson 7, and the OPC UA library of this repository:
+   copy `firmware/libraries/open62541` into your Arduino `libraries` folder, or pass
+   `--libraries firmware/libraries` to `arduino-cli`. In each sketch folder, copy
+   `config.example.h` to `config.h` (ignored by Git), set the Wi-Fi (2.4 GHz only), the laptop IP,
+   and the station / machine number, then flash. Board manager URL:
    ```
-   https://espressif.github.io/arduino-esp32/package_esp32_index.json
    https://static-cdn.m5stack.com/resource/arduino/package_m5stack_index.json
    ```
+   With `arduino-cli` (a build takes about 4 minutes, mostly the OPC UA library):
+   ```bash
+   arduino-cli compile --fqbn m5stack:esp32:m5stack_tab5 --libraries firmware/libraries firmware/CPLab_ProdStation
+   ```
+   ```bash
+   arduino-cli upload --fqbn m5stack:esp32:m5stack_tab5 -p /dev/cu.usbmodemXXXX firmware/CPLab_ProdStation
+   ```
+   The Tab5 and the laptop must be on the same network. On a phone hotspot, the laptop's IP can
+   change from one day to the next: check `BROKER_HOST` before flashing.
 3. **Node-RED**: install `@flowfuse/node-red-dashboard` and `node-red-contrib-opcua` from the
    palette, set `mqttReconnectTime: 2000` in `settings.js`, import `cplab_flows.json`, deploy
    (details in [nodered/README.md](nodered/README.md)). Dashboard at
@@ -287,9 +322,11 @@ the real line with the Tab5 stations.
 
 ## Known limits
 
-- Firmware written for the m5stack esp32 core 3.2.x but not compiled in this package; expect
-  small fixes on first build (pin choices, camera driver). The outage handling is not in the
-  firmware yet: today it runs in the simulated Tab5s ([simulator/](simulator/)).
+- The outage handling was tested on hardware with a production station and a maintenance Tab5;
+  the colour station and the HMI compile with it but were not flashed.
+- A 14 s outage can still switch to OPC UA: after the broker returns, the Tab5 may wait one retry
+  interval (up to 2 s) before reconnecting, so its own outage count reaches 15 s.
+- During an outage, an MQTT reconnection attempt can hold the Tab5's main loop for up to 1 s.
 - Tab5 screen texts are without accents (GFX free fonts are ASCII).
 - `cplab/prod/stN/count` is retained: after a test, reset the counters ("Remettre les compteurs a
   zero") so stations and dashboards restart from zero.
