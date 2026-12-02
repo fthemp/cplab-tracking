@@ -14,6 +14,11 @@
 //    cplab/cmd/<target>/action     {"cmd":"reboot|identify|reset|..."}
 //    cplab/ack/<devId>             acknowledgement of a displayed message
 //    <target> = devId (e.g. prod-st2) | group ("prod" / "maint") | "all"
+//    cplab/rel/<devId>/status      outage-handling status every 1 s (retained),
+//                                  also the echo probe (spec v5, cplab_reliability.h)
+//
+//  Every data message goes through cp::publish(): it gets a "seq", is buffered
+//  while the broker is unreachable and replayed afterwards (20 msg/s).
 // ============================================================================
 #pragma once
 #include <M5Unified.h>
@@ -21,7 +26,10 @@
 #include <PubSubClient.h>
 #include <ArduinoJson.h>
 #include <Preferences.h>
+#include <time.h>
+#include <sys/time.h>
 #include "config.h"
+#include "cplab_reliability.h"
 
 #ifndef FW_VERSION
 #define FW_VERSION "1.0.0"
@@ -121,9 +129,37 @@ struct Overlay {
 
 inline String topic(const String& sub) { return String(TOPIC_ROOT) + "/" + sub; }
 
+// ---- outage handling: the reliability link talks to MQTT through this port
+uint32_t mqttSince = 0;
+struct MqttPort : rel::Port {
+  bool connected() override { return mqtt.connected(); }
+  uint32_t connectedSinceMs() override { return mqttSince; }
+  bool publish(const std::string& t, const std::string& p, bool retain) override {
+    return mqtt.connected() && mqtt.publish(t.c_str(), p.c_str(), retain);
+  }
+  void forceReconnect() override { net.stop(); }   // probe timeout: the link is dead
+} port;
+rel::Link* link = nullptr;
+String bootId;
+
+// Epoch ms once NTP has set the clock, millis() before (still increasing)
+inline uint64_t wallMs() {
+  struct timeval tv;
+  gettimeofday(&tv, nullptr);
+  if (tv.tv_sec > 1700000000) return (uint64_t)tv.tv_sec * 1000ULL + tv.tv_usec / 1000;
+  return millis();
+}
+
+// Data messages go through the link (seq, buffer, replay). Heartbeats are
+// never buffered: sent only while the link is CONNECTED.
 inline bool publish(const String& sub, const String& payload, bool retain = false) {
-  if (!mqtt.connected()) return false;
-  return mqtt.publish(topic(sub).c_str(), payload.c_str(), retain);
+  if (sub.startsWith("hb/")) {
+    if (!link || link->state() != rel::CONNECTED || !mqtt.connected()) return false;
+    return mqtt.publish(topic(sub).c_str(), payload.c_str(), retain);
+  }
+  if (!link) return false;
+  link->publish(topic(sub).c_str(), payload.c_str(), retain, millis(), wallMs());
+  return true;
 }
 inline bool publishJson(const String& sub, JsonDocument& d, bool retain = false) {
   String s;
@@ -153,6 +189,12 @@ void callback(char* t, byte* p, unsigned int n) {
   pl.reserve(n);
   for (unsigned i = 0; i < n; i++) pl += (char)p[i];
 
+  if (link && tp == link->statusTopic().c_str()) {   // our own status: echo probe
+    JsonDocument e;
+    if (deserializeJson(e, pl) == DeserializationError::Ok)
+      link->onEcho((const char*)(e["boot"] | ""), e["probe"] | -1, e["seq"] | 0, millis());
+    return;
+  }
   const String cmdRoot = String(TOPIC_ROOT) + "/cmd/";
   if (tp.startsWith(cmdRoot)) {
     String rest = tp.substring(cmdRoot.length());          // "<target>/<kind>"
@@ -195,6 +237,8 @@ uint32_t lastWifiTry = 0, lastMqttTry = 0, lastHb = 0;
 
 void begin(const String& id, const String& role, const String& group, const String& title) {
   devId = id; devRole = role; devGroup = group; devTitle = title;
+  bootId = String(esp_random(), HEX);
+  link = new rel::Link(port, devId.c_str(), TOPIC_ROOT, bootId.c_str());
   WiFi.setPins(SDIO2_CLK, SDIO2_CMD, SDIO2_D0, SDIO2_D1, SDIO2_D2, SDIO2_D3, SDIO2_RST);
   WiFi.mode(WIFI_STA);
   WiFi.begin(WIFI_SSID, WIFI_PASS);
@@ -203,6 +247,9 @@ void begin(const String& id, const String& role, const String& group, const Stri
   mqtt.setCallback(callback);
   mqtt.setBufferSize(2048);
   mqtt.setKeepAlive(15);
+  mqtt.setSocketTimeout(1);            // wait at most 1 s for the broker's answer
+  net.setConnectionTimeout(1000);      // and 1 s for the TCP connection
+  configTime(0, 0, "pool.ntp.org", "time.google.com");   // ts in epoch ms when reachable
 }
 
 void loop() {
@@ -212,45 +259,66 @@ void loop() {
       WiFi.disconnect();
       WiFi.begin(WIFI_SSID, WIFI_PASS);
     }
-    return;
-  }
-  if (!mqtt.connected()) {
-    if (millis() - lastMqttTry > 3000) {
+  } else if (!mqtt.connected()) {
+    if (millis() - lastMqttTry > 2000) {             // spec v5: retry every 2 s
       lastMqttTry = millis();
       String cid = devId + "-" + String((uint32_t)ESP.getEfuseMac(), HEX);
       String will = topic("status/" + devId);
       const char* u = MQTT_USER[0] ? MQTT_USER : nullptr;
       const char* pw = MQTT_PASS[0] ? MQTT_PASS : nullptr;
       if (mqtt.connect(cid.c_str(), u, pw, will.c_str(), 1, true, "offline")) {
+        mqttSince = millis();
         mqtt.publish(will.c_str(), "online", true);
         subscribe("cmd/all/#");
         subscribe("cmd/" + devId + "/#");
         subscribe("cmd/" + devGroup + "/#");
+        mqtt.subscribe(link->statusTopic().c_str(), 0);   // echo probe
         if (onSubscribe) onSubscribe();
-        heartbeat();
-        lastHb = millis();
+        lastHb = millis() - 10000;                   // heartbeat once CONNECTED
       }
     }
-    return;
+  } else {
+    mqtt.loop();
   }
-  mqtt.loop();
-  if (millis() - lastHb > 10000) { lastHb = millis(); heartbeat(); }
+  if (link) link->tick(millis(), wallMs());          // buffer, replay, status, probe
+  if (millis() - lastHb > 10000 && link && link->state() == rel::CONNECTED) {
+    lastHb = millis();
+    heartbeat();
+  }
 }
 
 // ----------------------------------------------------------------------------
 //  Header with Wi-Fi / MQTT indicators
 // ----------------------------------------------------------------------------
 int lastLink = -1;
-inline int linkState() { return (WiFi.status() == WL_CONNECTED ? 1 : 0) + (mqtt.connected() ? 2 : 0); }
+// Wi-Fi, outage state and buffer fill: redraw the indicator when one changes
+inline int linkState() {
+  int s = (WiFi.status() == WL_CONNECTED ? 1 : 0);
+  if (!link) return s;
+  return s + 2 * (int)link->state() + 8 * (int)link->buffer.size() + 8000 * (int)link->buffer.dropped;
+}
 
+// Header indicator: Wi-Fi dot, then the outage state (spec v5 section 8)
+//   MQTT green = CONNECTED, TAMPON n amber = BUFFERING, REJEU n blue = RECOVERING,
+//   "-n" in red = messages dropped by a full buffer
 void drawLink() {
   int s = linkState();
-  int x = ui::W - 300;
-  M5.Display.fillRect(x, 0, 300, ui::HEADER_H, ui::INK);
-  M5.Display.fillCircle(x + 40, 36, 10, (s & 1) ? ui::GREEN : ui::RED);
-  ui::text("WiFi", x + 58, 36, &fonts::FreeSans12pt7b, ui::WHITE, ui::INK, middle_left);
-  M5.Display.fillCircle(x + 160, 36, 10, (s & 2) ? ui::GREEN : ui::RED);
-  ui::text("MQTT", x + 178, 36, &fonts::FreeSans12pt7b, ui::WHITE, ui::INK, middle_left);
+  int x = ui::W - 340;
+  M5.Display.fillRect(x, 0, 340, ui::HEADER_H, ui::INK);
+  M5.Display.fillCircle(x + 30, 36, 10, (s & 1) ? ui::GREEN : ui::RED);
+  ui::text("WiFi", x + 48, 36, &fonts::FreeSans12pt7b, ui::WHITE, ui::INK, middle_left);
+  uint16_t c = ui::RED;
+  String label = "MQTT";
+  if (link) {
+    rel::State st = link->state();
+    size_t n = link->buffer.size();
+    if (st == rel::CONNECTED) c = ui::GREEN;
+    else if (st == rel::RECOVERING) { c = ui::BLUE; label = "REJEU " + String((unsigned)n); }
+    else { c = mqtt.connected() ? ui::AMBER : ui::RED; label = "TAMPON " + String((unsigned)n); }
+    if (link->buffer.dropped) label += " -" + String((unsigned)link->buffer.dropped);
+  }
+  M5.Display.fillCircle(x + 130, 36, 10, c);
+  ui::text(label, x + 148, 36, &fonts::FreeSans12pt7b, ui::WHITE, ui::INK, middle_left);
   lastLink = s;
 }
 
