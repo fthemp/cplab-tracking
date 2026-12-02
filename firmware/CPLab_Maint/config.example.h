@@ -14,6 +14,7 @@
 
 // ===== Machine =====
 #define MACHINE_NUM            1      // 1..4
+#define MACHINE_NAME           "Convoyeur poste 1"
 #define VIB_PIN                53     // digital output DO
 #define VIB_AO_PIN             -1     // analog output, -1 if not wired
 #define VIB_ACTIVE_LOW         0      // most SW-420: HIGH while vibrating

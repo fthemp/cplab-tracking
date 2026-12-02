@@ -307,14 +307,21 @@ main{max-width:1600px;padding:26px}.box{border:1px solid #dbe3ed;border-radius:1
     </div>
   </div>
   <div class="net-bottom">
-    <div class="box"><h2>01 / Liaison de secours Node-RED</h2><p class="hint">WebSocket indépendant de Mosquitto. Adresse et format des messages à confirmer avec le responsable Node-RED.</p>
+    <div class="box"><h2>01 / Liaison de secours Node-RED</h2><p class="hint">WebSocket indépendant de Mosquitto. Le relais se connecte automatiquement. Renseigne une adresse uniquement si Node-RED se trouve sur un autre hôte.</p>
       <label class="field-label" for="relay-url">URL DU RELAIS WEBSOCKET</label><input id="relay-url" placeholder="ws://adresse-odroid:port/chemin">
-      <div class="actions"><button class="btn" id="relay-connect">Connecter le relais</button><button class="btn sec" id="relay-disconnect">Déconnecter</button></div><p class="hint" id="relay-status" role="status">Relais non configuré.</p>
+      <div class="actions"><button class="btn" id="relay-connect">Connecter le relais</button><button class="btn sec" id="relay-disconnect">Déconnecter</button></div><p class="hint" id="relay-status" role="status">En attente de connexion.</p>
     </div>
     <div class="box"><h2>02 / Banc d'essai de résilience</h2><span class="test-banner">MODE SIMULATION · PAS DE COUPURE RÉELLE</span>
       <p class="hint">Valider la séquence BUFFERING → OPC_FALLBACK à 15 s, puis RECOVERING → CONNECTED après stabilisation et rejeu.</p>
       <div class="actions"><button class="btn" id="demo-start">Simuler une coupure</button><button class="btn sec" id="demo-recover">Simuler le retour MQTT</button><button class="btn sec" id="demo-stop">Terminer la simulation</button></div>
       <p class="hint" id="demo-clock">Seuil de repli : 15 secondes.</p>
+    </div>
+  </div>
+  <div class="box">
+    <h2>Diagnostic par Tab5</h2>
+    <div style="overflow-x:auto">
+      <table><thead><tr><th>Tab5</th><th>État</th><th>Chemin</th><th>Tampon</th><th>Perdus</th><th>Envoyés</th><th>Reçus</th><th>Manquants</th><th>Doublons</th><th>Rejoués</th></tr></thead>
+      <tbody id="net-devices"></tbody></table>
     </div>
   </div>
   <div class="box"><div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap"><h2>03 / Journal des événements</h2><span class="hint">Traçabilité des changements d'état</span></div><div class="net-log" id="net-log"><div class="muted">Aucun événement.</div></div></div>
@@ -337,6 +344,10 @@ const DEVICES = ["prod-st1","prod-st2","prod-st3","prod-color","prod-hmi","maint
 const S = { stations:{}, color:{}, lastColor:null, order:{}, machines:{}, stats:{}, devices:{}, andon:[], events:[], acks:[] };
 let client = null, raf = 0, orderFormTouched = false;
 let mqttUp = false;
+const diagnostics = new Map(), latest = new Map(), eventsSeen = new Map();
+const paths = {MQTT:"MQTT", OPCUA:"OPC UA", REPLAY:"Rejeu MQTT", BUFFER:"Tampon local"};
+const diagnosticFields = ["sent","received","missing","dup","dropped","replayed","buffer","capacity","viaOpc","viaMqtt","loopMaxMs"];
+const states = ["CONNECTED","BUFFERING","OPC_FALLBACK","RECOVERING"];
 
 const $ = s => document.querySelector(s);
 const esc = v => String(v ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
@@ -353,17 +364,40 @@ DEVICES.forEach(d => $("#target").insertAdjacentHTML("beforeend", `<option value
 function setStatus(ok, text){ $("#status").classList.toggle("ok", ok); $("#status span").textContent = text; }
 
 function connect(){
-  if (!window.mqtt){ toast("mqtt.min.js introuvable : copiez-le a cote de index.html"); return; }
-  if (client){ client.end(true); client = null; }
-  const url = $("#url").value.trim(); store("url", url); store("user", $("#user").value);
-  setStatus(false, "Connexion...");
-  client = mqtt.connect(url, { username: $("#user").value || undefined, password: $("#pass").value || undefined,
-    clientId: "cplab-web-" + Math.random().toString(16).slice(2, 8), reconnectPeriod: 3000, connectTimeout: 6000 });
-  client.on("connect", () => { mqttUp = true; netTransportChanged(); setStatus(true, "Connecte"); client.subscribe(ROOT + "/#", { qos: 1 }); });
-  client.on("reconnect", () => { mqttUp = false; netTransportChanged(); setStatus(false, "Reconnexion..."); });
-  client.on("close", () => { mqttUp = false; netTransportChanged(); setStatus(false, "Deconnecte"); });
-  client.on("error", e => { mqttUp = false; netTransportChanged(); setStatus(false, "Erreur : " + e.message); });
-  client.on("message", onMessage);
+  const previous = client;
+  client = null;
+  previous?.end(true);
+  mqttUp = false;
+  const url = $("#url").value.trim();
+  store("url", url); store("user", $("#user").value);
+  if (!relayManualClose) { closeRelay(); ensureRelay(); }
+  netTransportChanged();
+  if (!window.mqtt) { setStatus(false, "Bibliothèque MQTT indisponible"); return; }
+  setStatus(false, "Connexion MQTT…");
+  let next;
+  try {
+    next = mqtt.connect(url, { username: $("#user").value || undefined, password: $("#pass").value || undefined,
+      clientId: "cplab-web-" + Math.random().toString(16).slice(2, 8), reconnectPeriod: 2000, connectTimeout: 6000, keepalive: 5 });
+  } catch (e) { setStatus(false, "Adresse MQTT invalide"); return; }
+  client = next;
+  const update = (up, label) => {
+    if (client !== next) return;
+    mqttUp = up; setStatus(up, label); netTransportChanged();
+  };
+  next.on("connect", () => {
+    if (client !== next) return;
+    next.subscribe(ROOT + "/#", { qos: 1 }, (error, grants) => {
+      if (!next.connected) return;
+      const ok = !error && grants?.some(grant => grant.qos <= 2);
+      update(!!ok, ok ? "MQTT connecté" : "Abonnement MQTT indisponible");
+    });
+  });
+  next.on("reconnect", () => update(false, "Reconnexion MQTT…"));
+  next.on("close", () => update(false, "MQTT déconnecté"));
+  next.on("error", () => update(false, "Erreur MQTT"));
+  next.on("message", (topic, buf, packet) => {
+    if (client === next) onMessage(topic, buf.toString(), {path:"MQTT", retain:packet?.retain});
+  });
 }
 $("#connect").addEventListener("click", connect);
 
@@ -374,25 +408,65 @@ function pub(topic, obj, retain=false){
 }
 
 // ------------------------------------------------------------- routing
-function onMessage(topic, buf){
-  const txt = buf.toString(); let j = null;
-  try { j = JSON.parse(txt); } catch(e) {}
-  const t = topic.split("/"); const now = Date.now();
-  if (t[1] === "reliability" && j && typeof j === "object") { receiveNet(j, "MQTT"); return; }
+function dataDevice(t) {
+  if (t[1] === "prod" && /^st[1-3]$/.test(t[2])) return "prod-" + t[2];
+  if (t[1] === "prod" && ["st4","color"].includes(t[2])) return "prod-color";
+  if (t[1] === "prod" && t[2] === "andon") return "prod-hmi";
+  if (t[1] === "maint") return "maint-" + t[2];
+  return null;
+}
+
+function onMessage(topic, payload, {path, device, retain}){
+  if (typeof topic !== "string") return;
+  const t = topic.split("/");
+  if (t[0] !== ROOT || !t[2]) return;
+  const txt = typeof payload === "string" ? payload : JSON.stringify(payload);
+  let j = payload;
+  if (typeof payload === "string") {
+    try { j = JSON.parse(payload); } catch { j = null; }
+  }
+  if (!j || typeof j !== "object" || Array.isArray(j)) j = null;
+  if (t[1] === "rel" && t[3] === "status") {
+    if (j) receiveNet({...j, device:t[2], loopMaxMs:j.loop_max_ms}, false, retain);
+    return;
+  }
+  const now = Date.now();
+  const origin = j?.replayed && path !== "OPCUA" ? "REPLAY" : path;
+  const publisher = device || dataDevice(t);
+  const old = latest.get(topic);
+  const isEvent = (t[1] === "prod" && t[2] === "andon") || t[1] === "ack" ||
+    (t[1] === "maint" && t[3] === "ack");
+  if (isEvent && retain) return;
+  if (Number.isSafeInteger(j?.seq)) {
+    if (isEvent) {
+      const key = JSON.stringify([publisher, diagnostics.get(publisher)?.boot, topic, j.seq]);
+      if (eventsSeen.has(key)) return;
+      eventsSeen.set(key, true);
+      if (eventsSeen.size > 4096) eventsSeen.delete(eventsSeen.keys().next().value);
+    } else if (old?.seq >= j.seq) {
+      return;
+    }
+  } else if (old && (retain || (j?.ts && old.ts > j.ts))) {
+    return;
+  }
+  if (t[1] === "prod" || t[1] === "maint") {
+    if (!j) return;
+    latest.set(topic, {seq:j.seq, ts:j.ts, publisher, origin, seen:now, retain});
+  }
   if (t[1] === "prod"){
     if (/^st[1-4]$/.test(t[2]) && t[3] === "count" && j) S.stations[t[2]] = Object.assign(j, { seen: now });
     else if (t[2] === "color" && t[3] === "count" && j) S.color = j;
     else if (t[2] === "color" && t[3] === "last" && j) S.lastColor = j;
     else if (t[2] === "order" && j){ S.order = j; fillOrderForm(); }
-    else if (t[2] === "andon" && j){ S.andon.unshift(Object.assign({ ts: now }, j)); S.andon = S.andon.slice(0, 30); toast("Andon : " + (j.type === "quality" ? "alerte qualite" : "appel superviseur")); }
+    else if (t[2] === "andon" && j){ S.andon.unshift(Object.assign({ ts: now }, j, {origin})); S.andon = S.andon.slice(0, 30); toast("Andon : " + (j.type === "quality" ? "alerte qualite" : "appel superviseur")); }
   } else if (t[1] === "maint" && j){
     const id = t[2];
     if (t[3] === "state"){
       const prev = S.machines[id];
-      if (prev && prev.state !== j.state){ S.events.unshift({ ts: now, id, from: prev.state, to: j.state, reason: j.reason, sim: j.sim }); S.events = S.events.slice(0, 80); }
+      if (prev && prev.state !== j.state){ S.events.unshift({ ts: now, id, from: prev.state, to: j.state, reason: j.reason, sim: j.sim, origin }); S.events = S.events.slice(0, 80); }
       S.machines[id] = Object.assign(j, { seen: now });
     } else if (t[3] === "stats") S.stats[id] = j;
-    else if (t[3] === "ack") { S.events.unshift({ ts: now, id, to: "ACK", reason: j.by || "" }); }
+    else if (t[3] === "ack") { S.events.unshift({ ts: now, id, to: "ACK", reason: j.by || "", origin }); }
   } else if (t[1] === "status"){
     const d = S.devices[t[2]] = S.devices[t[2]] || { id: t[2] }; d.online = txt === "online";
   } else if (t[1] === "hb" && j){
@@ -407,6 +481,14 @@ function schedule(){ if (!raf) raf = requestAnimationFrame(() => { raf = 0; rend
 // ------------------------------------------------------------- render
 function render(){ renderLine(); renderColors(); renderAndon(); renderMachines(); renderEvents(); renderDevices(); renderAcks(); }
 
+function dataLabel(topic) {
+  const d = latest.get(ROOT + "/" + topic);
+  if (!d) return "En attente de données";
+  const age = Math.max(0, Math.floor((Date.now() - (d.ts || d.seen)) / 1000));
+  const row = diagnostics.get(d.publisher);
+  const qualifier = d.retain ? " · valeur mémorisée" : row && isStale(row) ? " · Tab5 sans statut récent" : "";
+  return esc((paths[d.origin] || d.origin) + " · " + age + " s" + qualifier);
+}
 function wipMax(){ return Number(S.order.wip_max) || 3; }
 function online(id){ const d = S.devices[id]; return d ? d.online : null; }
 
@@ -426,6 +508,7 @@ function renderLine(){
       <div class="meta">${s.cadence ?? 0} pcs/min</div>
       ${tk ? `<span class="tk ${tkc}">${tk}</span>` : ""}
       ${on === false ? `<div class="offline">Tab5 hors ligne</div>` : ""}
+      <small class="meta">${dataLabel("prod/" + k + "/count")}</small>
     </article>`;
     if (i < 3){
       const a = S.stations[k], b = S.stations[keys[i+1]];
@@ -459,12 +542,12 @@ function renderColors(){
       <div class="trk"><div class="${n > t && t ? "" : c}" style="width:${pct}%;${n > t && t ? "background:var(--warn)" : ""}"></div></div>
       <span class="v">${n}${t ? " / " + t : ""}</span></div>`;
   });
-  $("#colors").innerHTML = h;
+  $("#colors").innerHTML = h + `<small class="muted">${dataLabel("prod/color/count")}</small>`;
 }
 
 function renderAndon(){
   if (!S.andon.length) return;
-  $("#andon").innerHTML = S.andon.map(a => `<div class="a-${esc(a.type)}"><time>${hm(a.ts)}</time><b>${a.type === "quality" ? "Alerte qualite" : "Appel superviseur"}</b> depuis ${esc(a.from)}</div>`).join("");
+  $("#andon").innerHTML = S.andon.map(a => `<div class="a-${esc(a.type)}"><time>${hm(a.ts)}</time><b>${a.type === "quality" ? "Alerte qualite" : "Appel superviseur"}</b> depuis ${esc(a.from)} · ${esc(paths[a.origin] || a.origin)}</div>`).join("");
 }
 
 const ST_FR = { RUN: "En marche", OFF: "Arret", ABNORMAL: "Anomalie" };
@@ -489,6 +572,8 @@ function renderMachines(){
         <div class="plan cur"><em>Prochaine curative</em>${st.next_cur ? esc(st.next_cur.date + "  " + st.next_cur.task) : "aucune"}</div>
         <div class="meter" title="Niveau vibratoire"><div style="width:${pct}%"></div></div>
         <div class="muted" style="font-size:13px">Activite ${m.activity ?? "--"} (seuils ${m.th_off ?? "-"} / ${m.th_high ?? "-"})${on === false ? " - Tab5 hors ligne" : ""}</div>
+        <small class="muted">État · ${dataLabel("maint/" + id + "/state")}</small>
+        <small class="muted">Statistiques · ${dataLabel("maint/" + id + "/stats")}</small>
         <div class="actions">
           <button class="btn small" data-act="ack" data-id="${id}">Acquitter</button>
           <button class="btn small sec" data-act="mcmd" data-id="${id}" data-cmd="learn">Apprendre</button>
@@ -502,7 +587,7 @@ function renderMachines(){
 
 function renderEvents(){
   if (!S.events.length) return;
-  $("#events").innerHTML = S.events.map(e => `<div class="e-${esc(e.to)}"><time>${hm(e.ts)}</time><b>${e.id.toUpperCase()}</b> ${esc(e.from || "")} vers ${esc(e.to)} ${esc(e.reason || "")}${e.sim ? " (sim)" : ""}</div>`).join("");
+  $("#events").innerHTML = S.events.map(e => `<div class="e-${esc(e.to)}"><time>${hm(e.ts)}</time><b>${esc(e.id.toUpperCase())}</b> ${esc(e.from || "")} vers ${esc(e.to)} ${esc(e.reason || "")}${e.sim ? " (sim)" : ""} · ${esc(paths[e.origin] || e.origin)}</div>`).join("");
 }
 
 function renderDevices(){
@@ -580,69 +665,147 @@ document.addEventListener("click", e => {
 
 
 // ------------------------------------------------------------- reliability module
-// Proposed diagnostic topic: cplab/reliability/<device>/status
-// Proposed relay payload: {type:"reliability", device:"prod-hmi", state:"BUFFERING",
-//   source:"BUFFER", sent:12, received:10, dropped:0, replayed:0, buffer:2, capacity:500, ts:...}
-// The final schema and relay endpoint must be agreed with the Node-RED team.
-const N = { state:"INCONNU", source:"Non determine", sent:null, received:null,
+const N = { state:"INCONNU", source:"Non déterminée", sent:null, received:null,
   dropped:null, replayed:null, buffer:null, capacity:null, updated:0, mode:"reel", events:[] };
-let relay = null, relayManualClose = false, demoTimer = null, demoStart = 0, demoReturn = 0;
+let relay = null, relayRetry = null, relayManualClose = false, demoTimer = null, demoStart = 0, demoReturn = 0;
+let activeTransport = "";
 function netLog(msg){
   N.events.unshift({ts:Date.now(), text:msg}); N.events=N.events.slice(0,60);
   $("#net-log").innerHTML=N.events.map(e=>`<div><time>${hm(e.ts)}</time>${esc(e.text)}</div>`).join("");
 }
 function netTransportChanged(){
-  if (N.mode === "demo") return;
-  if (!mqttUp && (!relay || relay.readyState !== WebSocket.OPEN)) {
-    $("#net-mode").textContent="Aucune liaison active : les donnees affichees peuvent etre perimees.";
-  } else $("#net-mode").textContent="Mode reel : donnees de diagnostic recues depuis Tab5 / Node-RED.";
+  const connected = relay?.readyState === WebSocket.OPEN;
+  const source = mqttUp ? "MQTT direct" : connected ? "Relais Node-RED" : "Hors ligne";
+  if (source !== activeTransport) netLog("Supervision · " + source);
+  activeTransport = source;
   renderNet();
 }
-function receiveNet(j, path){
-  if (N.mode === "demo" || !j || typeof j !== "object") return;
-  const valid=["CONNECTED","BUFFERING","OPC_FALLBACK","RECOVERING"];
-  const state = valid.includes(j.state) ? j.state : N.state;
-  if (state !== N.state) netLog("Etat : " + N.state + " -> " + state + " (" + path + ")");
-  N.state=state; N.source=String(j.source || path).slice(0,80);
-  for(const k of ["sent","received","dropped","replayed","buffer","capacity"]){
-    if(j[k] !== undefined && j[k] !== null && Number.isFinite(Number(j[k])) && Number(j[k]) >= 0) N[k]=Number(j[k]);
+function isStale(row){
+  return !row || !row.seen || Date.now() - row.seen >= 5000 || row.relayStale && Date.now() - (row.directSeen || 0) >= 5000;
+}
+function receiveNet(j, fromRelay, retained = false){
+  if (!j || typeof j.device !== "string" || !j.device || !states.includes(j.state)) return;
+  let row = diagnostics.get(j.device) || {};
+  const time = fromRelay ? j.statusTs : j.ts;
+  if (Number.isFinite(time) && row.statusTs > time) return;
+  if (retained && row.seen) return;
+  if (j.boot && row.boot && j.boot !== row.boot) {
+    for (const [topic, value] of latest) if (value.publisher === j.device) latest.delete(topic);
+    row = {};
   }
-  N.updated=Date.now(); renderNet();
+  if (j.boot) row.boot = j.boot;
+  if (Number.isFinite(time)) row.statusTs = time;
+  if (row.state !== j.state) netLog(j.device + " · " + j.state);
+  Object.assign(row, {state:j.state, path:j.path});
+  if (!retained && !j.stale) row.seen = Date.now();
+  if (!fromRelay && !retained) row.directSeen = Date.now();
+  if (fromRelay) {
+    row.relayStale = !!j.stale;
+    row.relaySeen = Date.now();
+    row.relaySent = j.sent;
+    row.relayReplayed = j.replayed;
+  }
+  for (const key of diagnosticFields) {
+    if (fromRelay && ["sent","replayed"].includes(key)) continue;
+    if (Number.isFinite(j[key]) && j[key] >= 0) row[key] = j[key];
+  }
+  diagnostics.set(j.device, row);
 }
 function renderNet(){
-  const st=$("#net-state"); st.textContent=N.state; st.className="net-state " + N.state;
-  $("#net-hero-badge").textContent=N.mode === "demo" ? "● SIMULATION ACTIVE" : (N.state === "INCONNU" ? "● ÉTAT NON CONFIRMÉ" : "● DONNÉES REÇUES");
-  $("#net-link-label").textContent=N.mode === "demo" ? "TEST LOCAL" : (mqttUp ? "MQTT CONNECTÉ" : "MQTT INDISPONIBLE");
-  $("#net-source").textContent=N.source;
-  for(const k of ["sent","received","dropped","replayed"]) $("#net-"+k).textContent=N[k] == null ? "—" : N[k].toLocaleString("fr-FR");
-  $("#net-buffer").textContent=N.buffer == null ? "—" : N.buffer + " / " + (N.capacity ?? "?");
-  const pct=N.buffer != null && N.capacity > 0 ? Math.min(100,100*N.buffer/N.capacity) : 0;
+  const real = N.mode !== "demo";
+  const entries = [...new Set([...DEVICES, ...diagnostics.keys()])];
+  const fresh = entries.map(id => diagnostics.get(id)).filter(row => !isStale(row));
+  const statesNow = new Set(fresh.map(row => row.state));
+  const state = real ? statesNow.size === 1 ? fresh[0].state : statesNow.size ? "MIXTE" : "INCONNU" : N.state;
+  const st=$("#net-state"); st.textContent=state; st.className="net-state " + state;
+  $("#net-hero-badge").textContent=real ? `${fresh.length} / ${entries.length} TAB5 AVEC STATUT RÉCENT` : "● SIMULATION ACTIVE";
+  $("#net-link-label").textContent=real ? activeTransport.toUpperCase() : "TEST LOCAL";
+  $("#net-source").textContent=real ? activeTransport : N.source;
+  $("#net-mode").textContent=real ? "Les chemins et compteurs de chaque Tab5 figurent dans le tableau." :
+    "Simulation locale · données fictives";
+  const fmt = value => value == null ? "—" : value.toLocaleString("fr-FR");
+  for (const key of ["sent","received","dropped","replayed"]) {
+    const values = fresh.map(row => {
+      const relayFresh = Date.now() - (row.relaySeen || 0) < 5000;
+      if (key === "sent") return relayFresh ? row.relaySent : null;
+      if (key === "received") return relayFresh ? row.received : null;
+      if (key === "replayed") return relayFresh ? row.relayReplayed : row.replayed;
+      return row[key];
+    }).filter(Number.isFinite);
+    $("#net-"+key).textContent=fmt(real ? values.length ? values.reduce((total,value) => total + value,0) : null : N[key]);
+  }
+  const buffers = fresh.filter(row => row.buffer != null && row.capacity > 0);
+  const buffer = real ? buffers.length ? buffers.reduce((sum,row) => sum + row.buffer,0) : null : N.buffer;
+  const capacity = real ? buffers.reduce((sum,row) => sum + row.capacity,0) : N.capacity;
+  $("#net-buffer").textContent=buffer == null ? "—" : buffer + " / " + (capacity || "?");
+  const pct=buffer != null && capacity > 0 ? Math.min(100,100*buffer/capacity) : 0;
   $("#net-fill").style.width=pct+"%"; $("#net-progress").setAttribute("aria-valuenow",String(Math.round(pct)));
-  const age=N.updated ? Math.floor((Date.now()-N.updated)/1000) : null;
-  $("#net-freshness").textContent=age === null ? "Derniere mise a jour : aucune donnee." :
-    "Derniere mise a jour : il y a " + age + " s" + (age>10 ? " — DONNEES POTENTIELLEMENT PERIMEES" : "");
-  if(N.mode === "demo") $("#net-mode").textContent="SIMULATION LOCALE : aucune mesure reelle, aucune panne injectee.";
+  const last = real ? Math.max(0,...fresh.map(row => row.seen)) : N.updated;
+  $("#net-freshness").textContent=last ? "Dernier statut reçu il y a " + Math.floor((Date.now()-last)/1000) + " s" : "Aucun statut récent.";
+  $("#net-devices").innerHTML=entries.map(id => {
+    const row=diagnostics.get(id) || {};
+    const stale=isStale(row);
+    const relayFresh=Date.now() - (row.relaySeen || 0) < 5000;
+    return `<tr${stale ? ' style="opacity:.58"' : ""}><th scope="row">${esc(id)}</th>
+      <td>${esc(row.state || "En attente")}${row.state && stale ? " · périmé" : ""}</td>
+      <td>${esc(paths[row.path] || "—")}</td><td>${fmt(row.buffer)} / ${fmt(row.capacity)}</td>
+      <td>${fmt(row.dropped)}</td><td>${fmt(relayFresh ? row.relaySent : row.sent)}</td>
+      <td>${fmt(relayFresh ? row.received : null)}</td><td>${fmt(relayFresh ? row.missing : null)}</td>
+      <td>${fmt(relayFresh ? row.dup : null)}</td><td>${fmt(relayFresh ? row.relayReplayed : row.replayed)}</td></tr>`;
+  }).join("");
 }
-function connectRelay(){
-  const url=$("#relay-url").value.trim();
-  if(!/^wss?:\/\//i.test(url)){toast("Entrez une adresse ws:// ou wss:// valide");return;}
-  store("relay-url",url); relayManualClose=false;
-  if(relay){relay.onclose=null;relay.close();}
+function relayDefault(){
   try {
-    relay=new WebSocket(url);
-    $("#relay-status").textContent="Connexion au relais...";
-    relay.onopen=()=>{$("#relay-status").textContent="Relais WebSocket connecte";netLog("Relais connecte");netTransportChanged();};
-    relay.onmessage=e=>{
-      try {const j=JSON.parse(e.data);if(j && (j.type==="reliability" || j.state))receiveNet(j,"RELAIS NODE-RED");}
-      catch(err){console.warn("Message relais non JSON",err);}
-    };
-    relay.onerror=()=>{$("#relay-status").textContent="Erreur du relais (verifier l'adresse et Node-RED)";};
-    relay.onclose=()=>{$("#relay-status").textContent="Relais deconnecte";netLog("Relais deconnecte");netTransportChanged();};
-  }catch(err){$("#relay-status").textContent="Adresse du relais invalide";}
+    const url = new URL($("#url").value);
+    url.port = "1880"; url.pathname="/ws/cplab"; url.search=""; url.hash="";
+    return url.href;
+  } catch {
+    return `ws://${location.hostname || "localhost"}:1880/ws/cplab`;
+  }
+}
+function ensureRelay(){
+  if (relayManualClose || relay) return;
+  const override = $("#relay-url").value.trim();
+  const url = override || relayDefault();
+  $("#relay-url").placeholder = relayDefault();
+  if (!/^wss?:\/\//i.test(url)) { $("#relay-status").textContent="Adresse de relais invalide"; return; }
+  let ws;
+  try { ws = new WebSocket(url); } catch { $("#relay-status").textContent="Adresse de relais invalide"; return; }
+  relay = ws;
+  $("#relay-status").textContent="Connexion au relais…";
+  ws.onopen=()=>{ if (relay === ws) { $("#relay-status").textContent="Relais WebSocket connecté"; netTransportChanged(); } };
+  ws.onmessage=e=>{
+    if (relay !== ws) return;
+    let j;
+    try { j=JSON.parse(e.data); } catch { return; }
+    if (!j || typeof j !== "object") return;
+    if (j.type === "reliability") receiveNet(j, true);
+    if (j.type === "data" && (!mqttUp || j.path === "OPCUA")) onMessage(j.topic, j.payload, j);
+  };
+  ws.onerror=()=>{ if (relay === ws) $("#relay-status").textContent="Relais inaccessible"; };
+  ws.onclose=()=>{
+    if (relay !== ws) return;
+    relay=null;
+    $("#relay-status").textContent="Relais déconnecté";
+    netTransportChanged();
+    if (!relayManualClose) relayRetry=setTimeout(ensureRelay, 2000);
+  };
+}
+function closeRelay(){
+  clearTimeout(relayRetry);
+  const ws = relay;
+  relay = null;
+  ws?.close();
+  netTransportChanged();
 }
 $("#relay-url").value=load("relay-url","");
-$("#relay-connect").addEventListener("click",connectRelay);
-$("#relay-disconnect").addEventListener("click",()=>{relayManualClose=true;if(relay)relay.close();});
+$("#relay-connect").addEventListener("click",()=>{
+  store("relay-url",$("#relay-url").value.trim());
+  relayManualClose=false; closeRelay(); ensureRelay();
+});
+$("#relay-disconnect").addEventListener("click",()=>{
+  relayManualClose=true; closeRelay(); $("#relay-status").textContent="Relais désactivé manuellement";
+});
 function demoSet(state,source){
   if(N.state!==state)netLog("[SIMULATION] " + N.state + " -> " + state);
   N.state=state;N.source=source;N.updated=Date.now();renderNet();
