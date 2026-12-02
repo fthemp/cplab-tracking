@@ -1,10 +1,12 @@
 // Tests of firmware/cplab_reliability.h on a computer, with a fake clock and a
-// fake MQTT connection: the scenarios of simulator/tests/test_reliability.py
-// (without the OPC UA fallback, which the Tab5 firmware does not have yet).
+// fake MQTT connection and a fake OPC UA queue: the scenarios of
+// simulator/tests/test_reliability.py.
 //
 //   c++ -std=c++17 -Wall -I.. -o /tmp/test_rel test_reliability.cpp && /tmp/test_rel
 #include <cstdio>
 #include <cstdlib>
+#include <deque>
+#include <utility>
 #include <set>
 #include <string>
 #include <vector>
@@ -60,15 +62,40 @@ struct FakeMqtt : rel::Port {
   }
 };
 
+// OPC UA side: a queue the "network task" writes when the server is up
+struct FakeOpc : rel::OpcPort {
+  bool up = true;
+  std::deque<std::pair<rel::Msg, std::string>> q;
+  std::vector<Received> received;
+  std::string status;
+  void enqueue(const rel::Msg& m, const std::string& p) override { q.push_back({m, p}); }
+  std::deque<rel::Msg> takeBack() override {
+    std::deque<rel::Msg> back;
+    for (auto& e : q) back.push_back(e.first);
+    q.clear();
+    return back;
+  }
+  size_t pending() override { return q.size(); }
+  bool dropOldest() override { if (q.empty()) return false; q.pop_front(); return true; }
+  void setStatus(const std::string&, const std::string& p) override { status = p; }
+  void step() {
+    if (!up) return;
+    for (auto& e : q) received.push_back({e.first.topic, e.second});
+    q.clear();
+  }
+};
+
 // One simulated Tab5: a count (retained) every 1 s, an event every 0.5 s.
 struct Rig {
   uint32_t t = 1000;
   FakeMqtt mqtt;
+  FakeOpc opc;
   rel::Link link;
   int count = 0, events = 0;
   uint32_t nextCount = 1000, nextEvent = 1000;
 
-  explicit Rig(rel::Config cfg = rel::Config()) : link(mqtt, "prod-st1", "cplab", "b1", cfg) {
+  explicit Rig(rel::Config cfg = rel::Config(), bool withOpc = true)
+      : link(mqtt, withOpc ? &opc : nullptr, "prod-st1", "cplab", "b1", cfg) {
     mqtt.clock = &t;
     mqtt.link = &link;
     mqtt.since = t;
@@ -86,7 +113,9 @@ struct Rig {
         link.publish("cplab/prod/color/last", "{\"n\":" + std::to_string(events) + "}", false, t, t);
       }
       mqtt.step();
+      opc.step();
       link.tick(t, t);
+      if (!fallbackAt && link.state() == rel::OPC_FALLBACK) fallbackAt = t;
     }
   }
   void outage(uint32_t ms, const char* mode, uint32_t after) {
@@ -95,6 +124,8 @@ struct Rig {
   std::vector<Received> data() {
     std::vector<Received> out;
     for (auto& r : mqtt.received)
+      if (r.topic != link.statusTopic() && field(r.payload, "seq") >= 0) out.push_back(r);
+    for (auto& r : opc.received)
       if (r.topic != link.statusTopic() && field(r.payload, "seq") >= 0) out.push_back(r);
     return out;
   }
@@ -112,6 +143,17 @@ struct Rig {
     }
     return out;
   }
+  bool allEvents() {                                 // complete, any order (two paths)
+    auto e = eventsReceived();
+    std::set<long> got(e.begin(), e.end());
+    if ((int)got.size() != events) return false;
+    for (int i = 1; i <= events; i++) if (!got.count(i)) return false;
+    return true;
+  }
+  uint32_t switchedAt() {                            // first OPC_FALLBACK, 0 if none
+    return fallbackAt;
+  }
+  uint32_t fallbackAt = 0;
   bool allEventsInOrder() {
     auto e = eventsReceived();
     if ((int)e.size() != events) return false;
@@ -141,8 +183,40 @@ static void test_10s_outage_zero_loss(const char* mode) {
   CHECK(anyReplayed);
 }
 
+static void test_14s_stays_on_mqtt_16s_switches_to_opc() {
+  // 13 s, not 14 s: after the broker returns the Tab5 may wait up to one retry interval (2 s)
+  // before reconnecting, so a 14 s outage can reach 15 s on the Tab5's side and switch.
+  { Rig r; r.outage(13000, "stop", 12000); CHECK(r.switchedAt() == 0); CHECK(r.missing().empty()); }
+  Rig r; r.mqtt.setMode("stop"); uint32_t t0 = r.t; r.run(16000);
+  CHECK(r.switchedAt() && r.switchedAt() - t0 >= 13000 && r.switchedAt() - t0 <= 17000);
+  CHECK(!r.opc.status.empty());                      // status also written to OPC UA
+  r.mqtt.setMode("up"); r.run(15000);
+  CHECK(r.link.state() == rel::CONNECTED);
+  CHECK(r.missing().empty()); CHECK(r.allEvents());
+  CHECK(!r.opc.received.empty());
+  bool lateTs = false;
+  for (auto& d : r.opc.received) if (d.payload.find("\"ts\":") != std::string::npos) lateTs = true;
+  CHECK(lateTs);                                     // buffered messages written late carry ts
+}
+
+static void test_silent_drop_switches_to_opc_on_time() {
+  Rig r; r.mqtt.setMode("drop"); uint32_t t0 = r.t; r.run(18000);
+  CHECK(r.switchedAt() && r.switchedAt() - t0 >= 13000 && r.switchedAt() - t0 <= 17000);
+  r.mqtt.setMode("up"); r.run(15000);
+  CHECK(r.missing().empty()); CHECK(r.allEvents());
+}
+
+static void test_opc_server_down_messages_come_back_by_mqtt() {
+  Rig r; r.opc.up = false; r.mqtt.setMode("stop"); r.run(20000);
+  CHECK(r.link.state() == rel::OPC_FALLBACK);
+  CHECK(r.opc.pending() > 0);
+  r.mqtt.setMode("up"); r.run(20000);
+  CHECK(r.link.state() == rel::CONNECTED);
+  CHECK(r.missing().empty()); CHECK(r.allEventsInOrder());
+}
+
 static void test_20s_outage_keeps_buffering_then_replays() {
-  Rig r; r.mqtt.setMode("stop"); r.run(20000);
+  Rig r(rel::Config(), false); r.mqtt.setMode("stop"); r.run(20000);
   CHECK(r.link.state() == rel::BUFFERING);
   r.mqtt.setMode("up"); r.run(15000);
   CHECK(r.link.state() == rel::CONNECTED);
@@ -177,7 +251,7 @@ static void test_outage_during_replay_keeps_order() {
 }
 
 static void test_overflow_drops_oldest_without_gap() {
-  rel::Config c; c.bufferMax = 10;
+  rel::Config c; c.bufferMax = 10; c.tFallbackMs = 999000;
   Rig r(c); r.mqtt.setMode("stop"); r.run(10000);
   CHECK(r.link.buffer.size() == 10);
   r.mqtt.setMode("up"); r.run(10000);
@@ -189,7 +263,7 @@ static void test_overflow_drops_oldest_without_gap() {
 }
 
 static void test_overflow_keeps_messages_already_numbered(const char* mode) {
-  rel::Config c; c.bufferMax = 20;
+  rel::Config c; c.bufferMax = 20; c.tFallbackMs = 999000;
   Rig r(c);
   r.mqtt.setMode("drop");                            // sent, no echo: stays in flight
   if (std::string(mode) == "drop") r.run(4000);
@@ -208,14 +282,16 @@ static void test_overflow_keeps_messages_already_numbered(const char* mode) {
 }
 
 static void test_retained_kept_latest_only() {
-  Rig r; r.mqtt.setMode("stop"); r.run(12000);
+  rel::Config c; c.tFallbackMs = 999000;
+  Rig r(c); r.mqtt.setMode("stop"); r.run(12000);
   int counts = 0;
   for (auto& m : r.link.buffer.items()) if (m.topic == "cplab/prod/st1/count") counts++;
   CHECK(counts <= 2);                                // latest + maybe one already in flight
 }
 
 static void test_replay_rate_limited() {
-  Rig r; r.outage(12000, "stop", 0);
+  rel::Config c; c.tFallbackMs = 999000;
+  Rig r(c); r.outage(12000, "stop", 0);
   r.run(5000);                                       // reconnect + T_STABLE
   uint32_t before = r.link.replayed();
   r.run(1000);
@@ -241,7 +317,10 @@ int main() {
     {"connected_publishes_with_increasing_seq", test_connected_publishes_with_increasing_seq},
     {"10s_outage_zero_loss[stop]", [] { test_10s_outage_zero_loss("stop"); }},
     {"10s_outage_zero_loss[drop]", [] { test_10s_outage_zero_loss("drop"); }},
-    {"20s_outage_keeps_buffering_then_replays", test_20s_outage_keeps_buffering_then_replays},
+    {"13s_stays_on_mqtt_16s_switches_to_opc", test_14s_stays_on_mqtt_16s_switches_to_opc},
+    {"silent_drop_switches_to_opc_on_time", test_silent_drop_switches_to_opc_on_time},
+    {"opc_server_down_messages_come_back_by_mqtt", test_opc_server_down_messages_come_back_by_mqtt},
+    {"no_opc_port_keeps_buffering_then_replays", test_20s_outage_keeps_buffering_then_replays},
     {"silent_drop_detected_by_probe", test_silent_drop_detected_by_probe},
     {"three_5s_outages_in_a_row", test_three_5s_outages_in_a_row},
     {"outage_during_replay_keeps_order", test_outage_during_replay_keeps_order},

@@ -1,24 +1,29 @@
 // ============================================================================
 //  CPLab Tracking - outage handling (spec v5, sections 3 to 8)
 //
-//  C++ port of simulator/reliability.py, without the OPC UA fallback: after
-//  T_FALLBACK the Tab5 keeps buffering and replays over MQTT on return.
-//  No Arduino code here, so the logic is tested on a computer
-//  (firmware/tests/test_reliability.cpp). cplab_common.h connects it to MQTT.
+//  C++ port of simulator/reliability.py. No Arduino code here, so the logic is
+//  tested on a computer (firmware/tests/test_reliability.cpp). cplab_common.h
+//  connects it to MQTT (PubSubClient) and OPC UA (open62541).
 //
 //  This file is IDENTICAL in every sketch folder, like cplab_common.h.
 //
-//  States: CONNECTED   broker reachable, buffer empty -> publish directly
-//          BUFFERING   broker unreachable (or not stable yet) -> buffer
-//          RECOVERING  broker reachable for T_STABLE -> replay at 20 msg/s
+//  States: CONNECTED     broker reachable, buffer empty -> publish directly
+//          BUFFERING     outage < T_FALLBACK (or broker not stable yet) -> buffer
+//          OPC_FALLBACK  outage >= T_FALLBACK -> publish over OPC UA
+//          RECOVERING    broker reachable for T_STABLE -> replay at 20 msg/s
 //  Rules (same as reliability.py):
 //   * Echo probe: the status topic is published every second and subscribed to.
 //     No echo for T_PROBE -> link lost, outage start = last echo.
 //   * In-flight: messages sent since the last echo are kept; lost link -> put
 //     back at the front of the buffer (with their seq).
-//   * seq given at first transmission; none on heartbeat, status, online.
+//   * seq given at first transmission (MQTT or OPC UA); none on heartbeat,
+//     status, online.
 //   * Buffer: retained topics keep only their latest value (among messages
 //     without seq); overflow drops the oldest message WITHOUT seq first.
+//     BUFFER_MAX counts the buffer and the OPC UA queue together.
+//   * The fallback timer is paused while the broker is reachable but not yet
+//     stable; if it drops again, the outage restarts.
+//   Without an OPC UA port (nullptr), the Tab5 keeps buffering after T_FALLBACK.
 // ============================================================================
 #pragma once
 #include <stdint.h>
@@ -28,19 +33,23 @@
 
 namespace rel {
 
-enum State { CONNECTED, BUFFERING, RECOVERING };
+enum State { CONNECTED, BUFFERING, OPC_FALLBACK, RECOVERING };
 inline const char* stateName(State s) {
-  return s == CONNECTED ? "CONNECTED" : s == BUFFERING ? "BUFFERING" : "RECOVERING";
+  return s == CONNECTED ? "CONNECTED" : s == BUFFERING ? "BUFFERING"
+       : s == OPC_FALLBACK ? "OPC_FALLBACK" : "RECOVERING";
 }
 inline const char* pathName(State s) {
-  return s == CONNECTED ? "MQTT" : s == BUFFERING ? "BUFFER" : "REPLAY";
+  return s == CONNECTED ? "MQTT" : s == BUFFERING ? "BUFFER" : s == OPC_FALLBACK ? "OPCUA" : "REPLAY";
 }
 
 struct Config {
+  uint32_t tFallbackMs = 15000;   // outage duration that triggers OPC UA
   uint32_t tStableMs = 5000;      // broker reachable this long before replay
   uint32_t tProbeMs = 3000;       // no echo this long -> link lost
   uint32_t statusPeriodMs = 1000;
   uint32_t replayStepMs = 50;     // 20 messages per second
+  uint32_t reconnectMs = 2000;    // MQTT retry interval (BUFFERING / RECOVERING)
+  uint32_t reconnectFallbackMs = 5000;   // MQTT retry interval in OPC_FALLBACK
   size_t bufferMax = 500;
 };
 
@@ -59,6 +68,16 @@ struct Port {
   virtual bool publish(const std::string& topic, const std::string& payload, bool retain) = 0;
   virtual void forceReconnect() = 0;          // close the (dead) socket
   virtual ~Port() {}
+};
+
+// What the link needs from the OPC UA side: a queue written by a separate task
+struct OpcPort {
+  virtual void enqueue(const Msg& m, const std::string& payload) = 0;
+  virtual std::deque<Msg> takeBack() = 0;     // messages not written yet, oldest first
+  virtual size_t pending() = 0;
+  virtual bool dropOldest() = 0;
+  virtual void setStatus(const std::string& topic, const std::string& payload) = 0;
+  virtual ~OpcPort() {}
 };
 
 class Buffer {
@@ -84,6 +103,7 @@ class Buffer {
     trim();
   }
   Msg popFront() { Msg m = q_.front(); q_.pop_front(); return m; }
+  std::deque<Msg> takeAll() { std::deque<Msg> out; out.swap(q_); return out; }
 
  private:
   void trim() {
@@ -102,9 +122,9 @@ class Buffer {
 
 class Link {
  public:
-  Link(Port& port, const std::string& devId, const std::string& root, const std::string& boot,
-       Config cfg = Config())
-      : port_(port), cfg_(cfg), buffer(cfg.bufferMax), devId_(devId), boot_(boot) {
+  Link(Port& port, OpcPort* opc, const std::string& devId, const std::string& root,
+       const std::string& boot, Config cfg = Config())
+      : port_(port), opc_(opc), cfg_(cfg), buffer(cfg.bufferMax), devId_(devId), boot_(boot) {
     statusTopic_ = root + "/rel/" + devId + "/status";
   }
 
@@ -116,10 +136,14 @@ class Link {
     m.topic = topic; m.payload = payload; m.retain = retain; m.tsMs = wallMs;
     if (state_ == CONNECTED && buffer.empty()) {
       assign(m);
-      if (port_.publish(m.topic, encode(m, false), m.retain)) { inflight_.push_back(m); return; }
+      if (port_.publish(m.topic, encode(m, false, false), m.retain)) { inflight_.push_back(m); return; }
       lose(now, now);
+      buffer.push(m);                                // keeps its seq
+    } else if (state_ == OPC_FALLBACK && opc_) {
+      toOpc(m, false);
+    } else {
+      buffer.push(m);
     }
-    buffer.push(m);
   }
 
   // Our own status message came back (called from the MQTT callback).
@@ -132,7 +156,7 @@ class Link {
     }
   }
 
-  // Call often (every loop). Returns true when a status message was published.
+  // Call often (every loop). Returns true when a status message was sent.
   bool tick(uint32_t now, uint64_t wallMs) {
     uint32_t gap = started_ ? now - lastTick_ : 0;
     started_ = true;
@@ -152,11 +176,12 @@ class Link {
 
     if (state_ == CONNECTED) {
       if (!connected) lose(now, now);
-    } else if (state_ == BUFFERING) {
+    } else if (state_ == BUFFERING || state_ == OPC_FALLBACK) {
       if (connected) {
         if (now - port_.connectedSinceMs() >= cfg_.tStableMs) enterRecovering(now);
-      } else if (wasConnected_) {
-        t0_ = now;                                  // came back, then dropped again
+      } else {
+        if (wasConnected_) t0_ = now;               // came back, then dropped again
+        if (state_ == BUFFERING && opc_ && now - t0_ >= cfg_.tFallbackMs) enterFallback(now);
       }
     }
     if (state_ == RECOVERING) {
@@ -164,6 +189,13 @@ class Link {
       else replay(now);
     }
     wasConnected_ = connected;
+
+    if (opc_) {                                     // BUFFER_MAX = buffer + OPC UA queue
+      while (opc_->pending() + buffer.size() > cfg_.bufferMax) {
+        if (!opc_->dropOldest()) break;
+        buffer.dropped++;
+      }
+    }
 
     if ((int32_t)(now - nextStatus_) >= 0) {
       nextStatus_ = now + cfg_.statusPeriodMs;
@@ -180,33 +212,39 @@ class Link {
   int32_t seq() const { return seq_; }
   uint32_t replayed() const { return replayed_; }
   size_t inflight() const { return inflight_.size(); }
+  size_t fill() const { return buffer.size() + (opc_ ? opc_->pending() : 0); }
+  uint32_t reconnectIntervalMs() const {
+    return state_ == OPC_FALLBACK ? cfg_.reconnectFallbackMs : cfg_.reconnectMs;
+  }
   uint32_t loopMaxMs = 0;
 
  private:
   Port& port_;
+  OpcPort* opc_;
   Config cfg_;
 
  public:
   Buffer buffer;
 
   std::string statusJson(uint32_t now, uint64_t wallMs) const {
-    char b[420];
+    char b[440];
     double outage = state_ == CONNECTED ? 0.0 : (now - t0_) / 1000.0;
     snprintf(b, sizeof b,
              "{\"id\":\"%s\",\"boot\":\"%s\",\"state\":\"%s\",\"path\":\"%s\",\"buffer\":%u,"
              "\"capacity\":%u,\"dropped\":%u,\"seq\":%ld,\"sent\":%ld,\"replayed\":%u,"
              "\"outage_s\":%.1f,\"loop_max_ms\":%u,\"probe\":%ld,\"ts\":%llu}",
              devId_.c_str(), boot_.c_str(), stateName(state_), pathName(state_),
-             (unsigned)buffer.size(), (unsigned)cfg_.bufferMax, (unsigned)buffer.dropped,
+             (unsigned)fill(), (unsigned)cfg_.bufferMax, (unsigned)buffer.dropped,
              (long)seq_, (long)seq_, (unsigned)replayed_, outage, (unsigned)loopMaxMs,
              (long)probe_, (unsigned long long)wallMs);
     return b;
   }
 
-  // Add "seq" (and "ts", "replayed" for replays) to a JSON object payload.
-  static std::string encode(const Msg& m, bool replayed) {
+  // Add "seq" (and "ts" for late messages, "replayed" for replays) to a JSON object.
+  static std::string encode(const Msg& m, bool replayed, bool late = false) {
     std::string extra = "\"seq\":" + std::to_string(m.seq);
-    if (replayed) extra += ",\"ts\":" + std::to_string(m.tsMs) + ",\"replayed\":true";
+    if (replayed || late) extra += ",\"ts\":" + std::to_string(m.tsMs);
+    if (replayed) extra += ",\"replayed\":true";
     std::string p = m.payload;
     size_t end = p.find_last_of('}');
     if (end == std::string::npos) return p;        // not a JSON object: unchanged
@@ -231,8 +269,23 @@ class Link {
     if (!inflight_.empty()) { buffer.pushFront(inflight_); inflight_.clear(); }
   }
 
+  void toOpc(Msg& m, bool late) {
+    assign(m);
+    opc_->enqueue(m, encode(m, false, late));
+  }
+
+  void enterFallback(uint32_t now) {
+    setState(now, OPC_FALLBACK);
+    std::deque<Msg> all = buffer.takeAll();          // in order; latest value wins
+    for (auto& m : all) toOpc(m, true);
+  }
+
   void enterRecovering(uint32_t now) {
     setState(now, RECOVERING);
+    if (opc_) {
+      std::deque<Msg> back = opc_->takeBack();       // not written to OPC UA yet
+      if (!back.empty()) buffer.pushFront(back);
+    }
     nextReplay_ = now;
   }
 
@@ -255,10 +308,17 @@ class Link {
   }
 
   void sendStatus(uint32_t now, uint64_t wallMs) {
-    if (!port_.connected()) return;
-    probe_++;
-    if (!awaiting_) { awaiting_ = true; awaitProbe_ = probe_; awaitAt_ = now; }
-    port_.publish(statusTopic_, statusJson(now, wallMs), true);
+    std::string s;
+    if (port_.connected()) {
+      probe_++;
+      if (!awaiting_) { awaiting_ = true; awaitProbe_ = probe_; awaitAt_ = now; }
+      s = statusJson(now, wallMs);
+      port_.publish(statusTopic_, s, true);
+    }
+    if (state_ == OPC_FALLBACK && opc_) {
+      if (s.empty()) s = statusJson(now, wallMs);
+      opc_->setStatus(statusTopic_, s);
+    }
   }
 
   std::string devId_, boot_, statusTopic_;
