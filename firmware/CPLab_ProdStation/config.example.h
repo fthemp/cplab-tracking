@@ -14,6 +14,7 @@
 
 // ===== Station =====
 #define STATION_NUM            1      // 1, 2 or 3
+#define STATION_NAME           "Magasin"   // e.g. "Magasin", "Presse", "Controle"
 #define HALL_PIN               53     // G53 = Grove Port A
 #define HALL_ACTIVE_LOW        1
 #define MIN_PIECE_INTERVAL_MS  800    // debounce: one magnet passage = one piece

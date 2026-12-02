@@ -13,6 +13,7 @@
 #define TOPIC_ROOT   "cplab"
 
 // ===== Station 4 (colour) =====
+#define STATION_NAME           "Tri couleur"   // shown in the header
 #define HALL_PIN               53
 #define HALL_ACTIVE_LOW        1
 #define MIN_PIECE_INTERVAL_MS  800

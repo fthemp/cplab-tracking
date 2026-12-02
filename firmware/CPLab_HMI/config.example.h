@@ -12,5 +12,7 @@
 #define MQTT_PASS    ""
 #define TOPIC_ROOT   "cplab"
 
+#define LINE_NAME    "CP Lab 400"     // shown in the header
+
 // ===== HMI =====
 #define WIP_MAX_DEFAULT        3

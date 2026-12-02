@@ -162,7 +162,7 @@ void onAct(JsonDocument& d) {
 
 // ---------------------------------------------------------------- UI -------
 const int VX = 20, VY = 92;                 // preview 640x360
-const int RX = 680, RY = 92, RW = 580, RH = 500;
+const int PANEL_X = 680, RY = 92, RW = 580, RH = 500;
 ui::Button bCol[4] = {{20, 612, 150, 88, "Rouge", ui::RED}, {180, 612, 150, 88, "Vert", ui::GREEN},
                       {340, 612, 150, 88, "Bleu", ui::BLUE}, {500, 612, 150, 88, "Noir", ui::INK}};
 ui::Button bCal   = {680, 612, 270, 88, "Calibrer", ui::MUTED};
@@ -172,7 +172,7 @@ String sigR, sigM;
 void drawStatic() {
   M5.Display.fillScreen(ui::BG);
   cp::drawHeader("Poste 4 - " STATION_NAME, "OF " + ofName);
-  ui::panel(RX, RY, RW, RH, "Production par couleur / objectif OF");
+  ui::panel(PANEL_X, RY, RW, RH, "Production par couleur / objectif OF");
   for (auto& b : bCol) b.draw();
   bCal.draw(calibMode);
   bReset.draw();
@@ -217,14 +217,14 @@ void drawRight() {
   for (int i = 0; i < 4; i++) sig += "," + String(target[i]);
   if (sig == sigR) return;
   sigR = sig;
-  M5.Display.fillRect(RX + 10, RY + 46, RW - 20, RH - 56, ui::PANEL);
+  M5.Display.fillRect(PANEL_X + 10, RY + 46, RW - 20, RH - 56, ui::PANEL);
   for (int i = 0; i < C_N; i++) {
     int y = RY + 56 + i * 64;
-    M5.Display.fillRoundRect(RX + 20, y + 8, 36, 36, 6, COL_UI[i]);
-    ui::text(COL_FR[i], RX + 70, y + 26, &fonts::FreeSansBold12pt7b, ui::INK, ui::PANEL, middle_left);
+    M5.Display.fillRoundRect(PANEL_X + 20, y + 8, 36, 36, 6, COL_UI[i]);
+    ui::text(COL_FR[i], PANEL_X + 70, y + 26, &fonts::FreeSansBold12pt7b, ui::INK, ui::PANEL, middle_left);
     String v = String(cnt[i]) + (i < 4 && target[i] ? " / " + String(target[i]) : "");
-    ui::text(v, RX + RW - 24, y + 26, &fonts::FreeSansBold12pt7b, ui::INK, ui::PANEL, middle_right);
-    int bx = RX + 190, bw = RW - 330;
+    ui::text(v, PANEL_X + RW - 24, y + 26, &fonts::FreeSansBold12pt7b, ui::INK, ui::PANEL, middle_right);
+    int bx = PANEL_X + 190, bw = RW - 330;
     M5.Display.fillRoundRect(bx, y + 18, bw, 16, 4, ui::BG);
     uint32_t den = (i < 4 && target[i]) ? target[i] : (total ? total : 1);
     int fw = (int)((uint64_t)bw * cnt[i] / den); if (fw > bw) fw = bw;
@@ -232,10 +232,10 @@ void drawRight() {
     if (fw > 0) M5.Display.fillRoundRect(bx, y + 18, fw, 16, 4, bc);
   }
   int y = RY + 56 + C_N * 64 + 6;
-  M5.Display.drawFastHLine(RX + 20, y, RW - 40, ui::LINE);
-  ui::text("Total sorti: " + String(total), RX + 20, y + 16, &fonts::FreeSansBold18pt7b, ui::INK, ui::PANEL);
+  M5.Display.drawFastHLine(PANEL_X + 20, y, RW - 40, ui::LINE);
+  ui::text("Total sorti: " + String(total), PANEL_X + 20, y + 16, &fonts::FreeSansBold18pt7b, ui::INK, ui::PANEL);
   String wip = prevKnown ? String((int)prevCount - (int)total) : String("?");
-  ui::text("En-cours depuis poste 3: " + wip, RX + 20, y + 62, &fonts::FreeSans12pt7b, ui::INK, ui::PANEL);
+  ui::text("En-cours depuis poste 3: " + wip, PANEL_X + 20, y + 62, &fonts::FreeSans12pt7b, ui::INK, ui::PANEL);
 }
 
 void drawAll() { drawStatic(); drawPreview(); drawMeasure(); drawRight(); }
