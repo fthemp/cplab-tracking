@@ -1,0 +1,5 @@
+time_utc,label,mode,requested_s,actual_s,device,sent,received,missing,dup_dropped,buffer_dropped,replayed,via_opc,switch_to_opc_s,back_on_mqtt_s,verdict,notes
+2026-12-02T11:01:53.035Z,16 s (freeze),freeze,16,16.1,maint-m1,11,11,0,0,0,9,0,18.3,7.9,FAIL,OPC UA switch at 18.3 s
+2026-12-02T11:01:53.035Z,16 s (freeze),freeze,16,16.1,prod-st2,7,7,0,1,0,0,4,14.7,7.4,PASS,
+2026-12-02T11:41:32.055Z,16 s (freeze),freeze,16,16.1,maint-m1,7,7,0,1,0,0,3,14.7,7.2,PASS,
+2026-12-02T11:41:32.055Z,16 s (freeze),freeze,16,16.1,prod-st2,6,6,0,1,0,0,3,14.7,7.6,PASS,
